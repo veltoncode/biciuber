@@ -157,4 +157,34 @@ RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = public, extensions,
 $$;
 REVOKE EXECUTE ON FUNCTION public.claim_push_delivery(uuid,uuid,text),public.finish_push_delivery(uuid,uuid,text,boolean) FROM PUBLIC,anon,authenticated;
 GRANT EXECUTE ON FUNCTION public.claim_push_delivery(uuid,uuid,text),public.finish_push_delivery(uuid,uuid,text,boolean) TO service_role;
+-- Keep the webhook credential in Supabase Vault, never in source or client env.
+DO $$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM vault.decrypted_secrets WHERE name='bicitaxi_ride_push_webhook') THEN
+   PERFORM vault.create_secret(encode(extensions.gen_random_bytes(32),'hex'),'bicitaxi_ride_push_webhook','Database to Edge push authentication');
+ END IF;
+END $$;
+CREATE FUNCTION public.is_ride_push_webhook_authorized(p_authorization text)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, extensions, pg_temp AS $$
+ SELECT coalesce(p_authorization = 'Bearer ' || (SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name='bicitaxi_ride_push_webhook'),false);
+$$;
+REVOKE EXECUTE ON FUNCTION public.is_ride_push_webhook_authorized(text) FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.is_ride_push_webhook_authorized(text) TO service_role;
+CREATE OR REPLACE FUNCTION public.send_ride_push_webhook()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions, pg_temp AS $$
+DECLARE v_secret text;
+BEGIN
+ SELECT decrypted_secret INTO v_secret FROM vault.decrypted_secrets WHERE name='bicitaxi_ride_push_webhook';
+ IF v_secret IS NULL THEN RAISE EXCEPTION 'PUSH_WEBHOOK_NOT_CONFIGURED'; END IF;
+ PERFORM net.http_post(
+   url := 'https://flktszawcxbijndukbpf.supabase.co/functions/v1/send-ride-push',
+   headers := jsonb_build_object('Content-Type','application/json','Authorization','Bearer ' || v_secret),
+   body := jsonb_build_object('type',TG_OP,'schema',TG_TABLE_SCHEMA,'table',TG_TABLE_NAME,'record',to_jsonb(NEW),
+     'old_record',CASE WHEN TG_OP='UPDATE' THEN to_jsonb(OLD) ELSE NULL END),
+   timeout_milliseconds := 10000);
+ RETURN NEW;
+END;
+$$;
+REVOKE EXECUTE ON FUNCTION public.send_ride_push_webhook() FROM PUBLIC,anon,authenticated;
+DROP TRIGGER IF EXISTS send_ride_push ON public.rides;
+CREATE TRIGGER send_ride_push AFTER INSERT OR UPDATE ON public.rides FOR EACH ROW EXECUTE FUNCTION public.send_ride_push_webhook();
 COMMIT;

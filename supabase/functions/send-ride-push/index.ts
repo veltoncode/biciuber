@@ -33,21 +33,29 @@ const messages = {
 
 serve(async (req) => {
   try {
-    // Validação de Segredo do Webhook (prevenir chamadas externas não autorizadas)
-    const webhookSecret = Deno.env.get("WEBHOOK_SECRET");
     const authHeader = req.headers.get("authorization");
-    if (!webhookSecret || authHeader !== `Bearer ${webhookSecret}`) {
-      return new Response("Unauthorized", { status: 401 });
-    }
+    if (!authHeader) return new Response("Unauthorized", { status: 401 });
+    const supabaseClient = createClient(
+      Deno.env.get("SUPABASE_URL") ?? "", Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
+    );
+    const { data: authorized, error: authError } = await supabaseClient.rpc("is_ride_push_webhook_authorized", {
+      p_authorization: authHeader
+    });
+    if (authError) throw authError;
+    if (authorized !== true) return new Response("Unauthorized", { status: 401 });
 
     if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
     let payload;
     let eventType;
     try {
       payload = await req.json();
-      eventType = classifyRideEvent(payload);
+      if (payload?.type !== "HEALTH_CHECK") eventType = classifyRideEvent(payload);
     } catch {
       return new Response("Invalid webhook", { status: 400 });
+    }
+    if (payload.type === "HEALTH_CHECK") {
+      const ready = ["VAPID_PUBLIC_KEY","VAPID_PRIVATE_KEY","VAPID_SUBJECT"].every(key => Boolean(Deno.env.get(key)));
+      return new Response(JSON.stringify({ ready }), { status: ready ? 200 : 503, headers: { "Content-Type": "application/json" } });
     }
     const { record } = payload;
 
@@ -55,12 +63,6 @@ serve(async (req) => {
       // Mudança irrelevante para push
       return new Response("Ignored", { status: 200 });
     }
-
-    // Configuração Supabase Service Role
-    const supabaseClient = createClient(
-      Deno.env.get("SUPABASE_URL") ?? "",
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
-    );
 
     // Do not notify a stale webhook transition after the ride has already moved on.
     const { data: currentRide, error: rideError } = await supabaseClient.from("rides")

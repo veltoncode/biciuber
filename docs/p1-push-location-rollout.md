@@ -44,7 +44,11 @@ ser conferido pelo responsável pelo serviço antes da publicação.
    a Edge Function; não substituem esse teste de integração.
 4. Aplicar `20261203010000_p1_push_location.sql`, publicar a Edge Function com
    `delivery.js` e publicar o frontend/service worker na mesma janela.
-5. Conferir WEBHOOK_SECRET, VAPID e o webhook `public.rides` de INSERT/UPDATE.
+5. Conferir VAPID e o webhook `public.rides` de INSERT/UPDATE. A migration gera
+   o segredo do webhook no Supabase Vault; somente a Edge Function (service role)
+   pode validar o token. Não é necessário copiar WEBHOOK_SECRET manualmente.
+   A URL do webhook nesta migration aponta para o projeto biciuber identificado
+   no pré-deploy; revise o destino se reutilizar o código em outro projeto.
 6. Assinaturas legadas são desativadas e ficam fora do envio; os dispositivos
    precisam abrir o app e sincronizar novamente para entrar no novo modelo.
 7. Confirmar que anônimo não lê/publica GPS, que outra sessão não publica numa
@@ -62,3 +66,9 @@ Clientes antigos e Broadcast público não devem coexistir durante a implantaç�
 O custo de consultas do GPS deve ser monitorado antes de escalar. Limitação de
 PIN, proteção contra abuso de solicitações, consolidação Auth/Realtime e demais
 P1/P2 seguem como próximas etapas.
+
+O pré-deploy recebeu HTTP 500 numa chamada sem autenticação à função legada,
+impedindo confirmar a configuração do segredo. A autenticação
+agora usa um segredo gerado e armazenado no Vault, sem retornar seu valor ao
+cliente. HEALTH_CHECK exige autenticação e verifica a configuração VAPID sem
+enviar notificações. Vault e pg_net são simulados nos testes locais.

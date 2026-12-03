@@ -22,6 +22,14 @@ try {
   await client.query(`
     CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role BYPASSRLS;
     CREATE SCHEMA auth; CREATE SCHEMA extensions;
+    -- Minimal local doubles for hosted Vault/pg_net; never make real HTTP calls.
+    CREATE SCHEMA vault; CREATE SCHEMA net;
+    CREATE TABLE vault.test_secrets(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),name text UNIQUE,decrypted_secret text);
+    CREATE VIEW vault.decrypted_secrets AS SELECT * FROM vault.test_secrets;
+    CREATE FUNCTION vault.create_secret(new_secret text,new_name text,new_description text DEFAULT NULL,new_key_id uuid DEFAULT NULL)
+    RETURNS uuid LANGUAGE sql AS $$ INSERT INTO vault.test_secrets(name,decrypted_secret) VALUES(new_name,new_secret) RETURNING id $$;
+    CREATE FUNCTION net.http_post(url text,body jsonb DEFAULT '{}',params jsonb DEFAULT '{}',headers jsonb DEFAULT '{}',timeout_milliseconds integer DEFAULT 2000)
+    RETURNS bigint LANGUAGE sql AS $$ SELECT 1::bigint $$;
     CREATE EXTENSION pgcrypto SCHEMA extensions;
     CREATE TABLE auth.users(id uuid PRIMARY KEY, email text, raw_app_meta_data jsonb, raw_user_meta_data jsonb);
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS $$ SELECT nullif(current_setting('request.jwt.claim.sub',true),'')::uuid $$;
@@ -145,6 +153,10 @@ try {
   await role('anon','SELECT public.driver_logout($1)',[nextToken]);
   await denied('anon','SELECT * FROM public.get_driver_rides($1)',[nextToken]);
   check((await client.query("SELECT has_function_privilege('anon','public.cleanup_inactive_push_subscriptions(integer)','EXECUTE') AS allowed")).rows[0].allowed === false,'maintenance RPC is private');
+  await denied('anon',"SELECT public.is_ride_push_webhook_authorized('Bearer invalid')");
+  check((await role('service_role',"SELECT public.is_ride_push_webhook_authorized('Bearer invalid') AS ok")).rows[0].ok===false,'invalid webhook token fails closed');
+  const webhookToken=(await client.query("SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name='bicitaxi_ride_push_webhook'")).rows[0].decrypted_secret;
+  check((await role('service_role','SELECT public.is_ride_push_webhook_authorized($1) AS ok',['Bearer '+webhookToken])).rows[0].ok===true,'Vault credential authorizes backend webhook');
   console.log(`${count} security checks passed.`);
 } finally {
   await client?.end();

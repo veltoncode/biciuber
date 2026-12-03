@@ -45,6 +45,7 @@ async function edge({secret='test', databaseError=false, sendError=null, current
       return q;
     },
     async rpc(name,args){
+      if(name==='is_ride_push_webhook_authorized')return {data:secret!==null&&args.p_authorization==='Bearer test',error:null};
       if(name==='claim_push_delivery')return {data:deliveryState,error:null};
       if(name==='finish_push_delivery'&&args.p_success)deliveryState='sent';
       return {error:null};
@@ -75,6 +76,11 @@ test('edge reports database/send failures and expired endpoints distinctly',asyn
 test('unknown and inherited language names fall back safely',async()=>{
   const app=await edge({language:'__proto__'});
   assert.equal((await app.request()).status,200);assert.equal(app.sent,1);
+});
+
+test('authenticated config health check never sends notifications',async()=>{
+  const app=await edge();const result=await app.request({type:'HEALTH_CHECK'});
+  assert.equal(result.status,200);assert.equal((await result.json()).ready,true);assert.equal(app.sent,0);
 });
 
 test('edge ignores stale transitions',async()=>{
