@@ -190,11 +190,12 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, extensions, pg_te
  SELECT d.id, d.name, d.plate, d.is_available FROM public.drivers d WHERE d.id = public.driver_session_identity(p_session_token);
 $$;
 CREATE OR REPLACE FUNCTION public.set_driver_availability(p_session_token uuid, p_is_available boolean)
-RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions, pg_temp AS $$
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions, pg_temp AS $$
 DECLARE v_id uuid := public.driver_session_identity(p_session_token);
 BEGIN
  IF v_id IS NULL THEN RAISE EXCEPTION 'UNAUTHORIZED'; END IF;
  UPDATE public.drivers SET is_available = p_is_available WHERE id = v_id;
+ RETURN true;
 END;
 $$;
 CREATE OR REPLACE FUNCTION public.accept_ride(p_ride_id UUID, p_session_token UUID)

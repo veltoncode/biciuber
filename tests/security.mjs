@@ -31,6 +31,11 @@ try {
     CREATE PUBLICATION supabase_realtime;
   `);
   for (const name of (await readdir(new URL('../supabase/migrations/', import.meta.url))).filter(n => n.endsWith('.sql')).sort()) {
+    if (name === '20261203000000_p0_security.sql') {
+      // Production has this manually installed boolean-returning RPC.
+      await client.query(`CREATE FUNCTION public.set_driver_availability(p_session_token uuid,p_is_available boolean)
+        RETURNS boolean LANGUAGE sql AS $$ SELECT false $$`);
+    }
     await client.query(await readFile(new URL('../supabase/migrations/' + name, import.meta.url), 'utf8'));
     console.log('Migration OK:', name);
   }
