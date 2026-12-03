@@ -20,12 +20,7 @@ export function AvailableDrivers({ onBack, pickup, destination, count, hasLuggag
       setLoading(true);
       setError(false);
 
-      const { data, error } = await supabase
-        .from('drivers')
-        .select('id, name, phone, vehicle_type, is_available')
-        .eq('status', 'approved')
-        .eq('is_available', true)
-        .order('name');
+      const { data, error } = await supabase.rpc("get_available_drivers");
 
       if (error) {
         console.error("Erro ao buscar condutores disponíveis:", error);
@@ -34,7 +29,7 @@ export function AvailableDrivers({ onBack, pickup, destination, count, hasLuggag
       }
 
       // Garante que motoristas com is_available = false não apareçam na lista
-      const availableList = (data || []).filter(d => d.is_available === true);
+      const availableList = data || [];
       setDrivers(availableList);
     } catch (err) {
       console.error("Erro inesperado ao buscar motoristas:", err);

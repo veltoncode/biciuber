@@ -1,4 +1,4 @@
-﻿-- Rode isto no SQL Editor do seu projeto Supabase (Supabase.com > seu projeto > SQL Editor > New query)
+-- Rode isto no SQL Editor do seu projeto Supabase (Supabase.com > seu projeto > SQL Editor > New query)
 
 create table if not exists drivers (
   id uuid primary key default gen_random_uuid(),

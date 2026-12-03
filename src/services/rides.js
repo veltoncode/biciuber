@@ -1,3 +1,4 @@
+import { getStoredDriverSession } from "./driverAuth.js";
 import { supabase } from "../lib/supabaseClient";
 
 /**
@@ -46,17 +47,11 @@ export async function createRide(payload) {
  * @returns {Promise<Array<Object>>} Lista de corridas pendentes do Supabase
  */
 export async function getPendingRides() {
-  const nowIso = new Date().toISOString();
 
-  const { data, error } = await supabase
-    .from("rides")
-    .select(
-      "id, passenger_name, pickup_description, destination_description, passenger_count, has_luggage, notes, created_at, expires_at"
-    )
-    .eq("status", "REQUESTED")
-    .gt("expires_at", nowIso)
-    .is("driver_id", null)
-    .order("created_at", { ascending: true });
+
+  const { data, error } = await supabase.rpc("get_pending_rides", {
+    p_session_token: getStoredDriverSession()?.sessionToken
+  });
 
   if (error) {
     console.error("Erro técnico ao consultar corridas pendentes no Supabase:", error);
@@ -133,40 +128,31 @@ export async function cancelRide(rideId, publicTrackingToken) {
 export async function getActiveRideForDriver(driverId) {
   if (!driverId) return null;
 
-  const { data, error } = await supabase
-    .from("rides")
-    .select(
-      "id, passenger_name, passenger_phone, pickup_description, destination_description, pickup_lat, pickup_lng, passenger_count, has_luggage, notes, status, driver_id, created_at, accepted_at, driver_arrived_at, started_at, completed_at, cancelled_at"
-    )
-    .eq("driver_id", driverId)
-    .in("status", ["ACCEPTED", "DRIVER_ARRIVING", "DRIVER_ARRIVED", "IN_PROGRESS"])
-    .order("accepted_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+  const { data, error } = await supabase.rpc("get_driver_rides", {
+    p_session_token: getStoredDriverSession()?.sessionToken
+  });
 
   if (error) {
     console.error("Erro técnico ao consultar corrida ativa do motorista no Supabase:", error);
     throw error;
   }
 
-  return data || null;
+  return data?.find(r => ["ACCEPTED", "DRIVER_ARRIVING", "DRIVER_ARRIVED", "IN_PROGRESS"].includes(r.status)) || null;
 }
 
-export async function getDriverById(driverId) {
+export async function getDriverById(driverId, rideId, trackingToken) {
   if (!driverId) return null;
 
-  const { data, error } = await supabase
-    .from("drivers")
-    .select("id, name, phone, plate, is_available")
-    .eq("id", driverId)
-    .maybeSingle();
+  const { data, error } = await supabase.rpc("get_ride_driver", {
+    p_ride_id: rideId, p_tracking_token: trackingToken
+  });
 
   if (error) {
     console.error("Erro técnico ao consultar motorista por ID no Supabase:", error);
     throw error;
   }
 
-  return data || null;
+  return data?.[0] || null;
 }
 
 export async function updateRideStatus(rideId, newStatus, sessionToken) {
@@ -201,177 +187,67 @@ export async function updateRideStatus(rideId, newStatus, sessionToken) {
   return updated;
 }
 
-/**
- * Assina mudanças em tempo real para uma corrida específica (Passageiro).
- * @param {string} rideId 
- * @param {Function} onChange 
- * @param {Function} onError 
- * @returns {Function} Função de cleanup
- */
-export function subscribeToRide(rideId, onChange, onError) {
-  if (!rideId) return () => {};
-
-  const channel = supabase.channel(`ride_${rideId}`);
-
-  channel
-    .on(
-      "postgres_changes",
-      {
-        event: "UPDATE",
-        schema: "public",
-        table: "rides",
-        filter: `id=eq.${rideId}`,
-      },
-      (payload) => {
-        if (payload.errors) {
-          if (onError) onError(payload.errors);
-          return;
-        }
-        if (onChange) onChange(payload.new);
-      }
-    )
-    .subscribe((status, err) => {
-      if (status === 'SUBSCRIBED' && onError) {
-        onError(null);
-      }
-      if (err && onError) {
-        console.error("Erro na assinatura realtime da corrida:", err);
-        onError(err);
-      }
-    });
-
-  return () => {
-    supabase.removeChannel(channel);
+// Custom driver sessions are not Supabase JWTs. Poll authorized RPCs instead of
+// opening a public Postgres Changes subscription that cannot carry this identity.
+function poll(load, onData, onError) {
+  let stopped = false;
+  let timer;
+  const tick = async () => {
+    try {
+      const data = await load();
+      if (!stopped) { onData(data); onError?.(null); }
+    } catch (err) { if (!stopped) onError?.(err); }
+    if (!stopped) timer = setTimeout(tick, 4000);
   };
+  tick();
+  return () => { stopped = true; clearTimeout(timer); };
 }
 
-/**
- * Assina mudanças em corridas pendentes para a lista do motorista.
- * @param {Function} onInsert
- * @param {Function} onUpdate
- * @param {Function} onDelete
- * @param {Function} onError 
- * @returns {Function} Função de cleanup
- */
+export function subscribeToRide(rideId, trackingToken, onChange, onError) {
+  return poll(async () => {
+    const { data, error } = await supabase.rpc("get_tracked_ride", {
+      p_ride_id: rideId, p_tracking_token: trackingToken
+    });
+    if (error) throw error;
+    return data?.[0];
+  }, ride => { if (ride) onChange(ride); }, onError);
+}
+
 export function subscribeToPendingRides(onInsert, onUpdate, onDelete, onError) {
-  const channel = supabase.channel('pending_rides_list');
-
-  channel
-    .on(
-      "postgres_changes",
-      {
-        event: "INSERT",
-        schema: "public",
-        table: "rides",
-      },
-      (payload) => {
-        if (onInsert) onInsert(payload.new);
-      }
-    )
-    .on(
-      "postgres_changes",
-      {
-        event: "UPDATE",
-        schema: "public",
-        table: "rides",
-      },
-      (payload) => {
-        if (onUpdate) onUpdate(payload.new);
-      }
-    )
-    .on(
-      "postgres_changes",
-      {
-        event: "DELETE",
-        schema: "public",
-        table: "rides",
-      },
-      (payload) => {
-        if (onDelete) onDelete(payload.old);
-      }
-    )
-    .subscribe((status, err) => {
-      if (status === 'SUBSCRIBED' && onError) {
-        onError(null);
-      }
-      if (err && onError) {
-        console.error("Erro na assinatura realtime da lista pendente:", err);
-        onError(err);
-      }
-    });
-
-  return () => {
-    supabase.removeChannel(channel);
-  };
+  let previous = new Map();
+  return poll(getPendingRides, rides => {
+    const next = new Map(rides.map(r => [r.id, r]));
+    for (const ride of rides) {
+      if (previous.has(ride.id)) onUpdate?.(ride);
+      else onInsert?.(ride);
+    }
+    for (const [id, ride] of previous) if (!next.has(id)) onDelete?.(ride);
+    previous = next;
+  }, onError);
 }
 
-/**
- * Assina mudanças na corrida ativa pertencente a um motorista.
- * @param {string} driverId 
- * @param {Function} onChange
- * @param {Function} onError 
- * @returns {Function} Função de cleanup
- */
 export function subscribeToDriverRide(driverId, onChange, onError) {
-  if (!driverId) return () => {};
-
-  const channel = supabase.channel(`driver_ride_${driverId}`);
-
-  channel
-    .on(
-      "postgres_changes",
-      {
-        event: "UPDATE",
-        schema: "public",
-        table: "rides",
-        filter: `driver_id=eq.${driverId}`,
-      },
-      (payload) => {
-        if (onChange) onChange(payload.new);
-      }
-    )
-    .subscribe((status, err) => {
-      if (status === 'SUBSCRIBED' && onError) {
-        onError(null);
-      }
-      if (err && onError) {
-        console.error("Erro na assinatura realtime da corrida ativa do motorista:", err);
-        onError(err);
-      }
+  let previous = new Map();
+  return poll(async () => {
+    const { data, error } = await supabase.rpc("get_driver_rides", {
+      p_session_token: getStoredDriverSession()?.sessionToken
     });
-
-  return () => {
-    supabase.removeChannel(channel);
-  };
+    if (error) throw error;
+    return data || [];
+  }, rides => {
+    for (const ride of rides) {
+      if (previous.get(ride.id) !== ride.updated_at) onChange(ride);
+    }
+    previous = new Map(rides.map(r => [r.id, r.updated_at]));
+  }, onError);
 }
 
-/**
- * Assina exclusão do próprio driver (invalidação de sessão zumbi).
- * @param {string} driverId 
- * @param {Function} onDeleted 
- * @returns {Function} Função de cleanup
- */
-export function subscribeToDriverStatus(driverId, onDeleted) {
-  if (!driverId) return () => {};
-
-  const channel = supabase.channel(`driver_status_${driverId}`);
-
-  channel
-    .on(
-      "postgres_changes",
-      {
-        event: "DELETE",
-        schema: "public",
-        table: "drivers",
-        filter: `id=eq.${driverId}`,
-      },
-      () => {
-        if (onDeleted) onDeleted();
-      }
-    )
-    .subscribe();
-
-  return () => {
-    supabase.removeChannel(channel);
-  };
+export function subscribeToDriverStatus(driverId, { onDeleted }) {
+  return poll(async () => {
+    const { data, error } = await supabase.rpc("get_driver_profile", {
+      p_session_token: getStoredDriverSession()?.sessionToken
+    });
+    if (error) throw error;
+    return data?.[0];
+  }, profile => { if (!profile) onDeleted?.(); });
 }
