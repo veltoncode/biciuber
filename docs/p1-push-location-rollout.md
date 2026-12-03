@@ -1,6 +1,7 @@
 # P1 — push e localização autorizada
 
-Esta etapa depende das correções P0 (PR #1). Não foi aplicada em produção.
+Esta etapa depende das correções P0 (PR #1). P0 e P1 foram implantados no
+projeto Supabase biciuber e em https://biciuber.vercel.app.
 
 ## Mudanças
 
@@ -72,3 +73,26 @@ impedindo confirmar a configuração do segredo. A autenticação
 agora usa um segredo gerado e armazenado no Vault, sem retornar seu valor ao
 cliente. HEALTH_CHECK exige autenticação e verifica a configuração VAPID sem
 enviar notificações. Vault e pg_net são simulados nos testes locais.
+
+## Registro da implantação
+
+- Frontend: build de produção `dpl_En6Cs3YwpWEVQjztDNeeS3pLh1w6`, commit
+  `d8ffdafc9c2e254ae3b880e5a65061b7a5670ecb`, promovido após as migrations.
+- Supabase: `flktszawcxbijndukbpf`; função `send-ride-push` versão 3.
+- Cópia lógica privada dos dados públicos, funções e permissões feita antes da
+  alteração. Isso não substitui backup físico/PITR do projeto inteiro.
+- Metadados das migrations alinhados às versões dos arquivos do repositório.
+  A etapa de visibilidade administrativa 20240114000000 já existia manualmente
+  no banco e foi registrada como baseline, sem reescrever usuários de Auth.
+- 54 verificações SQL locais e 11 testes de push passaram. Em produção, um teste
+  transacional de login, aceite, GPS, conclusão e logout passou e foi revertido;
+  nenhuma corrida/motorista de teste permaneceu e os webhooks de teste não foram
+  enviados, pois pg_net só processa requisições após COMMIT.
+- HEALTH_CHECK do webhook respondeu HTTP 200 com ready=true, sem notificações.
+- Verificação de segurança do Supabase retornou zero alertas críticos.
+- HTTP das rotas e artefato do frontend conferidos. Falta validar a entrega real
+  de push e o compartilhamento GPS em aparelhos de usuários, incluindo iOS/PWA.
+- Sessões antigas de motorista foram revogadas; novo login é necessário.
+
+Não reverta apenas o frontend para a versão anterior às correções: aquela
+versão depende de permissões e assinaturas de RPC que foram removidas.
