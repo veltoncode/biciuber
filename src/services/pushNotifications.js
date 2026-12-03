@@ -1,3 +1,4 @@
+import { getStoredDriverSession } from "./driverAuth.js";
 import { supabase } from "../lib/supabaseClient.js";
 
 // Converte a chave pública VAPID base64 para Uint8Array (exigência da Push API)
@@ -110,12 +111,18 @@ export async function unsubscribeFromPush() {
   const subscription = await registration.pushManager.getSubscription();
 
   if (subscription) {
-    // Tenta desativar no Supabase primeiro
-    await supabase.rpc("disable_push_subscription", {
-      p_endpoint: subscription.endpoint,
+    const token = getDeviceTokens()[subscription.endpoint];
+    if (!token) return; // No authority to delete a server-side binding.
+    const { data: canUnsubscribe, error } = await supabase.rpc("disable_push_subscription", {
+      p_endpoint: subscription.endpoint, p_device_token: token, p_user_type: "DRIVER"
     });
-    
-    await subscription.unsubscribe();
+    if (error) throw error;
+    if (canUnsubscribe) {
+      await subscription.unsubscribe();
+      const tokens = getDeviceTokens();
+      delete tokens[subscription.endpoint];
+      localStorage.setItem(DEVICE_TOKENS_KEY, JSON.stringify(tokens));
+    }
   }
 }
 
@@ -130,63 +137,48 @@ function extractKeys(subscription) {
   };
 }
 
-// Registra a assinatura do motorista no banco via RPC segura com auto-cura
-export async function registerDriverPushSubscription(driverId, language = "pt-BR", forceRenew = false) {
-  try {
-    const subscription = await subscribeToPush(forceRenew);
-    const { p256dh, auth } = extractKeys(subscription);
-
-    const { error } = await supabase.rpc("upsert_push_subscription", {
-      p_endpoint: subscription.endpoint,
-      p_p256dh: p256dh,
-      p_auth: auth,
-      p_user_type: "DRIVER",
-      p_driver_id: driverId,
-      p_passenger_ride_id: null,
-      p_public_tracking_token: null,
-      p_user_agent: navigator.userAgent,
-      p_language: language,
-    });
-
-    if (error) throw error;
-    return true;
-  } catch (err) {
-    console.error("Erro ao registrar push para driver:", err);
-    
-    // Evita loop de auto-cura em caso de falha de rede ou timeout do Supabase RPC
-    const isNetworkOrDbError = err?.message?.includes("fetch") || err?.code === "PGRST" || err?.message?.includes("network");
-    
-    if (!forceRenew && !isNetworkOrDbError) {
-      console.warn("Possível falha de criptografia/token local. Tentando auto-cura de Push (renovação forçada)...");
-      return registerDriverPushSubscription(driverId, language, true);
-    }
-    
-    throw err;
-  }
+const DEVICE_TOKENS_KEY = "bicitaxi-push-device-tokens";
+function getDeviceTokens() {
+  try { return JSON.parse(localStorage.getItem(DEVICE_TOKENS_KEY) || "{}"); }
+  catch { return {}; }
 }
 
-// Registra a assinatura do passageiro no banco via RPC segura
-export async function registerPassengerPushSubscription(rideId, publicTrackingToken, language = "pt-BR") {
-  try {
-    const subscription = await subscribeToPush();
-    const { p256dh, auth } = extractKeys(subscription);
-
-    const { error } = await supabase.rpc("upsert_push_subscription", {
-      p_endpoint: subscription.endpoint,
-      p_p256dh: p256dh,
-      p_auth: auth,
-      p_user_type: "PASSENGER",
-      p_driver_id: null,
-      p_passenger_ride_id: rideId,
-      p_public_tracking_token: publicTrackingToken,
-      p_user_agent: navigator.userAgent,
-      p_language: language,
-    });
-
-    if (error) throw error;
-    return true;
-  } catch (err) {
-    console.error("Erro ao registrar push para passageiro:", err);
-    throw err;
+async function registerBinding(identity, language, renew = false) {
+  const subscription = await subscribeToPush(renew);
+  const { p256dh, auth } = extractKeys(subscription);
+  const tokens = getDeviceTokens();
+  const { data, error } = await supabase.rpc("upsert_push_subscription", {
+    p_endpoint: subscription.endpoint, p_p256dh: p256dh, p_auth: auth,
+    p_device_token: tokens[subscription.endpoint] || null,
+    p_session_token: null, p_passenger_ride_id: null, p_public_tracking_token: null,
+    ...identity, p_user_agent: navigator.userAgent, p_language: language
+  });
+  if (error) {
+    // Renew only when the browser lost its device capability, never on DB/network errors.
+    if (!renew && error.message?.includes("PUSH_DEVICE_REQUIRED")) return registerBinding(identity, language, true);
+    throw error;
   }
+  const latest = getDeviceTokens();
+  latest[subscription.endpoint] = data;
+  localStorage.setItem(DEVICE_TOKENS_KEY, JSON.stringify(latest));
+  return true;
+}
+
+// Silent login synchronization and the subscribe card can run together.
+// Serialize enrollment so both use the capability returned by the first request.
+let registrationQueue = Promise.resolve();
+function enqueueRegistration(work) {
+  const result = registrationQueue.then(work, work);
+  registrationQueue = result.catch(() => {});
+  return result;
+}
+
+export async function registerDriverPushSubscription(driverId, language = "pt-BR", forceRenew = false) {
+  const session = getStoredDriverSession();
+  if (!session || session.id !== driverId) throw new Error("UNAUTHORIZED");
+  return enqueueRegistration(() => registerBinding({ p_user_type: "DRIVER", p_session_token: session.sessionToken }, language, forceRenew));
+}
+
+export async function registerPassengerPushSubscription(rideId, publicTrackingToken, language = "pt-BR") {
+  return enqueueRegistration(() => registerBinding({ p_user_type: "PASSENGER", p_passenger_ride_id: rideId, p_public_tracking_token: publicTrackingToken }, language));
 }

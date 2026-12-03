@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test:security": "node tests/security.mjs"
+    "test:security": "node tests/security.mjs",
+    "test:push": "node --test tests/push-delivery.test.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",
