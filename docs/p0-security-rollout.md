@@ -35,7 +35,7 @@ migration; editar o arquivo antigo não atualiza o banco implantado.
 
 Publique também `send-ride-push`: agora ausência de `WEBHOOK_SECRET` bloqueia a
 chamada. Configure o mesmo segredo forte no webhook e na Edge Function.
-Nenhuma dessas etapas foi aplicada automaticamente em produção.
+O registro da implantação concluída está em `docs/p1-push-location-rollout.md`.
 
 ## Validação depois da implantação
 

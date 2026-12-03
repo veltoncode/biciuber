@@ -30,41 +30,28 @@ export default function PushSubscribeCard({ userType, driverId, rideId, publicTr
   const [errorMsg, setErrorMsg] = useState("");
 
   useEffect(() => {
-    checkStatus();
-  }, []);
-
-  const checkStatus = async () => {
-    try {
-      if (!isPushSupported()) {
-        setStatus("unsupported");
-        return;
-      }
-
-      const permission = getNotificationPermission();
-
-      if (permission === "denied") {
-        setStatus("permission-denied");
-        return;
-      }
-
-      if (permission === "default") {
-        setStatus("permission-default");
-        return;
-      }
-
-      if (permission === "granted") {
-        const sub = await getCurrentPushSubscription();
-        if (sub) {
-          setStatus("subscription-active");
-        } else {
-          setStatus("subscription-missing");
+    let active = true;
+    const sync = async () => {
+      try {
+        let next;
+        if (!isPushSupported()) next = "unsupported";
+        else if (getNotificationPermission() === "denied") next = "permission-denied";
+        else if (getNotificationPermission() !== "granted") next = "permission-default";
+        else if (!await getCurrentPushSubscription()) next = "subscription-missing";
+        else {
+          if (userType === "DRIVER") await registerDriverPushSubscription(driverId, i18n.language);
+          else await registerPassengerPushSubscription(rideId, publicTrackingToken, i18n.language);
+          next = "subscription-active";
         }
+        if (active) setStatus(next);
+      } catch {
+        if (active) setStatus("error");
       }
-    } catch (err) {
-      console.error("Push check error:", err);
-      setStatus("error");
-    }
-  };
+    };
+    setStatus("checking");
+    sync();
+    return () => { active = false; };
+  }, [userType, driverId, rideId, publicTrackingToken, i18n.language]);
 
   const handleSubscribe = async () => {
     if (isIOS() && !isStandalone()) {
@@ -80,8 +67,8 @@ export default function PushSubscribeCard({ userType, driverId, rideId, publicTr
       let perm = getNotificationPermission();
       if (perm !== "granted") {
         perm = await requestNotificationPermission();
-        if (perm === "denied") {
-          setStatus("permission-denied");
+        if (perm !== "granted") {
+          setStatus(perm === "denied" ? "permission-denied" : "permission-default");
           setLoading(false);
           return;
         }

@@ -23,7 +23,7 @@ import AppAlertBanner from "./components/AppAlertBanner.jsx";
 import PushSubscribeCard from "./components/PushSubscribeCard.jsx";
 import { playAlertSound, vibrateAlert, unlockAudio, canPlaySound, toggleSoundPref } from "./services/appAlerts.js";
 import { unsubscribeFromPush, isPushSupported, getNotificationPermission, registerDriverPushSubscription, getCurrentPushSubscription } from "./services/pushNotifications.js";
-import { createRideLocationChannel, broadcastDriverLocation, subscribeToDriverLocation, removeRideLocationChannel } from "./services/rideLocation.js";
+import { createRideLocationSession, publishDriverLocation, subscribeToDriverLocation, stopRideLocationSession } from "./services/rideLocation.js";
 import RideMap from "./components/RideMap.jsx";
 import { AvailableDrivers } from "./components/passenger/AvailableDrivers.jsx";
 import LanguageSelector from "./components/LanguageSelector.jsx";
@@ -361,7 +361,7 @@ function PassengerApp({ onNavigateToDriver, onNavigateToHome }) {
     return () => unsubscribe();
   }, [activeRide?.id, activeRide?.driver_id, cancelling, t]);
 
-  // GPS 2: Supabase Realtime para a localização do motorista
+  // Localização autorizada por sessão/token da corrida.
   useEffect(() => {
     // Only subscribe if ride is active and has a driver assigned
     if (!activeRide || !activeRide.driver_id || cancelling) return;
@@ -373,12 +373,12 @@ function PassengerApp({ onNavigateToDriver, onNavigateToHome }) {
 
     const unsubscribe = subscribeToDriverLocation(
       activeRide.id,
+      activeRide.publicTrackingToken,
       (location) => {
         setDriverLocation(location);
-        console.log("[GPS PASSENGER] driverLocation state updated");
       },
       (err) => {
-        console.warn("Realtime Location Error:", err);
+        console.warn("Erro ao consultar localização:", err);
       }
     );
 
@@ -1365,12 +1365,12 @@ function DriverApp({ driver, onLogout }) {
   };
 
   const stopSharingLocation = () => {
-    if (watchId.current) {
+    if (watchId.current !== null) {
       navigator.geolocation.clearWatch(watchId.current);
       watchId.current = null;
     }
     if (gpsChannel.current) {
-      removeRideLocationChannel(gpsChannel.current);
+      stopRideLocationSession(gpsChannel.current);
       gpsChannel.current = null;
     }
     setGpsStatus("off");
@@ -1386,13 +1386,10 @@ function DriverApp({ driver, onLogout }) {
     setGpsStatus("loading");
     
     // Garantir limpeza anterior
-    if (watchId.current) navigator.geolocation.clearWatch(watchId.current);
-    if (gpsChannel.current) removeRideLocationChannel(gpsChannel.current);
+    if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
+    if (gpsChannel.current) stopRideLocationSession(gpsChannel.current);
 
-    console.log("[GPS DRIVER] rideId:", activeDriverRide.id);
-    console.log("[GPS DRIVER] channel:", `ride-location:${activeDriverRide.id}`);
-
-    const channel = createRideLocationChannel(activeDriverRide.id);
+    const channel = createRideLocationSession(activeDriverRide.id);
     gpsChannel.current = channel;
 
     const getDistance = (lat1, lon1, lat2, lon2) => {
@@ -1406,11 +1403,14 @@ function DriverApp({ driver, onLogout }) {
     let lastValidPos = null;
 
     channel.subscribe(async (status, error) => {
-      console.log("[GPS DRIVER] subscription:", status, error);
+      if (status === 'CHANNEL_ERROR') {
+        stopSharingLocation();
+        return;
+      }
       if (status === 'SUBSCRIBED') {
-        console.log("[GPS DRIVER] watchPosition iniciou");
         watchId.current = navigator.geolocation.watchPosition(
           async (position) => {
+            if (channel.closed) return;
             const acc = position.coords.accuracy;
             // 1. Ignorar se precisão for muito ruim (ruído intenso do aparelho)
             if (acc > 50) return;
@@ -1441,13 +1441,16 @@ function DriverApp({ driver, onLogout }) {
             // Throttle: 1 envio a cada 2s
             if (now - lastGpsEmit.current >= 2000) {
               lastGpsEmit.current = now;
-              const result = await broadcastDriverLocation(gpsChannel.current, {
-                latitude: lat,
-                longitude: lng,
-                accuracy: acc,
-                timestamp: position.timestamp
-              });
-              console.log("[GPS DRIVER] broadcast result:", result);
+              try {
+                await publishDriverLocation(channel, {
+                  latitude: lat,
+                  longitude: lng,
+                  accuracy: acc,
+                  timestamp: position.timestamp
+                });
+              } catch {
+                stopSharingLocation();
+              }
             }
           },
           (error) => {

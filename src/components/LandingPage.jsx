@@ -1083,9 +1083,11 @@ export default function LandingPage({ onNavigate }) {
                 </>
               ) : (
                 <>
-                  <p><strong>1. Coleta Mínima de Dados:</strong> O BiciTaxi coleta exclusivamente o número de telefone informado para viabilizar a comunicação e localização durante o pedido de corrida.</p>
+                  <p><strong>1. Coleta Mínima de Dados:</strong> O BiciTaxi utiliza os dados informados no cadastro e na corrida, como nome, telefone, partida e destino. A posição de embarque é incluída quando você autoriza o uso da localização.</p>
                   <p><strong>2. Uso do Telefone:</strong> O telefone do passageiro é compartilhado apenas com o condutor que aceitar a corrida ou utilizado para iniciar o contato via WhatsApp.</p>
-                  <p><strong>3. Não Comercialização:</strong> Nenhum dado pessoal é vendido, alugado ou repassado a terceiros para fins de marketing ou publicidade.</p>
+                  <p><strong>3. Localização do Condutor:</strong> O compartilhamento depende da autorização do condutor. Durante a corrida, o passageiro pode consultar a última posição compartilhada. Essa posição substitui a anterior, deixa de ser exibida após 30 segundos sem atualização e é removida ao parar o compartilhamento, encerrar a corrida ou na limpeza de dados vencidos.</p>
+                  <p><strong>4. Notificações:</strong> Se você ativar as notificações, o aplicativo registra uma assinatura do navegador para enviar avisos relacionados às corridas.</p>
+                  <p><strong>5. Não Comercialização:</strong> Nenhum dado pessoal é vendido, alugado ou repassado a terceiros para fins de marketing ou publicidade.</p>
                 </>
               )}
             </div>

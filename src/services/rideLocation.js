@@ -1,90 +1,62 @@
 import { supabase } from "../lib/supabaseClient";
+import { getStoredDriverSession } from "./driverAuth.js";
 
-/**
- * Serviço de localização em tempo real (GPS Etapa 2).
- * Privacidade: As coordenadas são enviadas por Broadcast e NÃO são salvas no banco de dados.
- * O rastreio só existe enquanto a corrida está ativa e o canal está aberto.
- */
-
-/**
- * Cria a referência para o canal de broadcast de localização de uma corrida.
- * @param {string} rideId 
- * @returns {object} O canal do Supabase Realtime
- */
-export function createRideLocationChannel(rideId) {
-  if (!rideId) return null;
-  return supabase.channel(`ride-location:${rideId}`, {
-    config: {
-      broadcast: { ack: false } // ack false melhora a performance para streams de dados
-    }
-  });
-}
-
-/**
- * Motorista: envia sua localização via Broadcast.
- */
-export async function broadcastDriverLocation(channel, location) {
-  if (!channel) return;
-  
-  // Validação básica
-  if (location.latitude < -90 || location.latitude > 90) return;
-  if (location.longitude < -180 || location.longitude > 180) return;
-
-  const result = await channel.send({
-    type: "broadcast",
-    event: "driver-location",
-    payload: {
-      latitude: location.latitude,
-      longitude: location.longitude,
-      accuracy: location.accuracy,
-      timestamp: location.timestamp || Date.now()
-    }
-  });
-  return result;
-}
-
-/**
- * Passageiro: assina o canal para escutar a localização do motorista.
- * @returns {function} Cleanup function
- */
-export function subscribeToDriverLocation(rideId, onLocation, onError) {
-  if (!rideId) return () => {};
-
-  console.log("[GPS PASSENGER] rideId:", rideId);
-  console.log("[GPS PASSENGER] channel:", `ride-location:${rideId}`);
-
-  const channel = createRideLocationChannel(rideId);
-
-  channel
-    .on(
-      "broadcast",
-      { event: "driver-location" },
-      (payload) => {
-        console.log("[GPS PASSENGER] localização recebida:", payload);
-        const loc = payload.payload;
-        if (loc && loc.latitude >= -90 && loc.latitude <= 90 && loc.longitude >= -180 && loc.longitude <= 180) {
-          onLocation(loc);
-        }
+// Only the latest sample is stored. RPCs authorize the driver and passenger;
+// samples older than 30 seconds are not returned. No public Broadcast channel.
+export function createRideLocationSession(rideId) {
+  const token = getStoredDriverSession()?.sessionToken;
+  const session = {
+    rideId, token, closed: false,
+    async subscribe(callback) {
+      try {
+        const { data, error } = await supabase.rpc("get_driver_profile", { p_session_token: token });
+        if (!session.closed) callback(!error && data?.length ? "SUBSCRIBED" : "CHANNEL_ERROR", error);
+      } catch (error) {
+        if (!session.closed) callback("CHANNEL_ERROR", error);
       }
-    )
-    .subscribe((status, err) => {
-      console.log("[GPS PASSENGER] subscription:", status, err);
-      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-        if (onError) onError(err || new Error(status));
-      }
-    });
-
-  return () => {
-      console.log("[GPS] cleanup channel passenger", `ride-location:${rideId}`);
-    supabase.removeChannel(channel);
+    }
   };
+  return session;
 }
 
-/**
- * Remove o canal quando a corrida terminar ou o motorista sair.
- */
-export function removeRideLocationChannel(channel) {
-  if (channel) {
-    supabase.removeChannel(channel);
-  }
+export async function publishDriverLocation(session, location) {
+  if (!session || session.closed) return;
+  const { latitude, longitude, accuracy } = location;
+  if (![latitude, longitude, accuracy].every(Number.isFinite) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180 || accuracy < 0) return;
+  const { error } = await supabase.rpc("publish_ride_location", {
+    p_ride_id: session.rideId, p_session_token: session.token,
+    p_lat: latitude, p_lng: longitude, p_accuracy: accuracy
+  });
+  if (error) throw error;
+}
+
+export function subscribeToDriverLocation(rideId, trackingToken, onLocation, onError) {
+  let closed = false;
+  let timer;
+  let expiryTimer;
+  const tick = async () => {
+    try {
+      const { data, error } = await supabase.rpc("read_ride_location", {
+        p_ride_id: rideId, p_tracking_token: trackingToken
+      });
+      if (error) throw error;
+      const sample = data?.[0];
+      if (!closed) {
+        clearTimeout(expiryTimer);
+        onLocation(sample ? { ...sample, timestamp: Date.parse(sample.updated_at) } : null);
+        if (sample) expiryTimer = setTimeout(() => { if (!closed) onLocation(null); }, 30000);
+      }
+    } catch (err) { if (!closed) { onLocation(null); onError?.(err); } }
+    if (!closed) timer = setTimeout(tick, 3000);
+  };
+  tick();
+  return () => { closed = true; clearTimeout(timer); clearTimeout(expiryTimer); };
+}
+
+export function stopRideLocationSession(session) {
+  if (!session) return;
+  session.closed = true;
+  supabase.rpc("stop_ride_location", { p_ride_id: session.rideId, p_session_token: session.token })
+    .then(({ error }) => { if (error) console.warn("Não foi possível encerrar a localização."); })
+    .catch(() => console.warn("Não foi possível encerrar a localização."));
 }

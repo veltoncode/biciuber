@@ -1,4 +1,4 @@
-const CACHE_NAME = "bicitaxi-v5";
+const CACHE_NAME = "bicitaxi-v6";
 
 const CORE_ASSETS = [
   "/",
@@ -124,31 +124,17 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-
-  const urlToOpen = event.notification.data.url || "/";
-
-  event.waitUntil(
-    clients.matchAll({ type: "window", includeUncontrolled: true }).then((windowClients) => {
-      // Procura uma janela já aberta do BiciTaxi
-      let matchingClient = null;
-
-      for (let i = 0; i < windowClients.length; i++) {
-        const windowClient = windowClients[i];
-        if (windowClient.url.includes(self.location.origin)) {
-          matchingClient = windowClient;
-          break;
-        }
-      }
-
-      if (matchingClient) {
-        // Foca a janela existente e (se o navegador permitir) navega para a url especificada
-        matchingClient.focus();
-        // Opcional: matchingClient.navigate(urlToOpen) - mas pode causar recarregamento indesejado no react. 
-        // O foco geralmente basta pois o realtime cuida da atualização da tela.
-      } else {
-        // Se não houver janela aberta, abre uma nova
-        clients.openWindow(urlToOpen);
-      }
-    })
-  );
+  let target = new URL("/", self.location.origin);
+  try {
+    const candidate = new URL(event.notification.data?.url || "/", self.location.origin);
+    if (candidate.origin === self.location.origin && ["/motorista", "/app"].includes(candidate.pathname)) target = candidate;
+  } catch { /* Fall back to this origin. */ }
+  event.waitUntil((async () => {
+    const windows = await clients.matchAll({ type: "window", includeUncontrolled: true });
+    const existing = windows.find(client => new URL(client.url).origin === self.location.origin);
+    if (existing) {
+      if (new URL(existing.url).pathname !== target.pathname) await existing.navigate(target.href);
+      await existing.focus();
+    } else await clients.openWindow(target.href);
+  })());
 });

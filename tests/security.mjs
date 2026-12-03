@@ -22,6 +22,14 @@ try {
   await client.query(`
     CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role BYPASSRLS;
     CREATE SCHEMA auth; CREATE SCHEMA extensions;
+    -- Minimal local doubles for hosted Vault/pg_net; never make real HTTP calls.
+    CREATE SCHEMA vault; CREATE SCHEMA net;
+    CREATE TABLE vault.test_secrets(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),name text UNIQUE,decrypted_secret text);
+    CREATE VIEW vault.decrypted_secrets AS SELECT * FROM vault.test_secrets;
+    CREATE FUNCTION vault.create_secret(new_secret text,new_name text,new_description text DEFAULT NULL,new_key_id uuid DEFAULT NULL)
+    RETURNS uuid LANGUAGE sql AS $$ INSERT INTO vault.test_secrets(name,decrypted_secret) VALUES(new_name,new_secret) RETURNING id $$;
+    CREATE FUNCTION net.http_post(url text,body jsonb DEFAULT '{}',params jsonb DEFAULT '{}',headers jsonb DEFAULT '{}',timeout_milliseconds integer DEFAULT 2000)
+    RETURNS bigint LANGUAGE sql AS $$ SELECT 1::bigint $$;
     CREATE EXTENSION pgcrypto SCHEMA extensions;
     CREATE TABLE auth.users(id uuid PRIMARY KEY, email text, raw_app_meta_data jsonb, raw_user_meta_data jsonb);
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS $$ SELECT nullif(current_setting('request.jwt.claim.sub',true),'')::uuid $$;
@@ -81,10 +89,50 @@ try {
   await role('anon','SELECT public.set_driver_availability($1,true)',[token]);
   const directory = (await role('anon','SELECT * FROM public.get_available_drivers()')).rows;
   check(directory.length === 1 && directory[0].phone === '5591999999999' && !('pin_hash' in directory[0]) && !('cpf' in directory[0]), 'public contact directory excludes credentials and CPF');
+  await denied('anon', 'SELECT * FROM public.push_devices');
+  await denied('anon', 'SELECT * FROM public.ride_live_locations');
+  const endpoint = 'https://fcm.googleapis.com/fcm/send/test-browser';
+  const pushSql = 'SELECT public.upsert_push_subscription($1,$2,$3,$4,$5,$6,$7,$8) AS token';
+  const driverPush = [endpoint,'A'.repeat(88),'B'.repeat(24),'DRIVER',token,null,null,null];
+  await denied('anon',pushSql,[...driverPush.slice(0,4),null,null,null,null]);
+  await denied('anon',pushSql,['https://localhost/private',...driverPush.slice(1)]);
+  const deviceToken = (await role('anon',pushSql,driverPush)).rows[0].token;
+  check(!!deviceToken,'driver registers an authorized push device');
+  await denied('anon',pushSql,driverPush);
+  const passengerPush = [endpoint,'A'.repeat(88),'B'.repeat(24),'PASSENGER',null,ride.id,ride.public_tracking_token,deviceToken];
+  await denied('anon',pushSql,[...passengerPush.slice(0,6),user,deviceToken]);
+  await role('anon',pushSql,passengerPush);
+  const secondRide = (await role('anon','SELECT * FROM public.create_ride($1,$2,$3,$4,$5,$6,$7,$8,$9)',payload)).rows[0];
+  await role('anon',pushSql,[...passengerPush.slice(0,5),secondRide.id,secondRide.public_tracking_token,deviceToken]);
+  check((await client.query('SELECT * FROM public.push_subscriptions WHERE endpoint=$1 AND is_active',[endpoint])).rowCount===3,'one browser keeps driver and two passenger bindings');
+  await denied('anon','SELECT public.disable_push_subscription($1,$2)',[endpoint,user]);
+  check((await role('anon',"SELECT public.disable_push_subscription($1,$2,'DRIVER') AS removed",[endpoint,deviceToken])).rows[0].removed===false,'driver logout preserves passenger push');
+  check((await client.query('SELECT * FROM public.push_subscriptions WHERE endpoint=$1',[endpoint])).rowCount===2,'only driver binding is removed');
+  await role('anon',pushSql,[...driverPush.slice(0,7),deviceToken]);
+  const sub = (await client.query("SELECT id FROM public.push_subscriptions WHERE endpoint=$1 AND user_type='DRIVER'",[endpoint])).rows[0].id;
+  await denied('anon',"SELECT public.claim_push_delivery($1,$2,'NEW_RIDE')",[sub,ride.id]);
+  const claim = async () => (await role('service_role',"SELECT public.claim_push_delivery($1,$2,'NEW_RIDE') AS state",[sub,ride.id])).rows[0].state;
+  check(await claim()==='claimed','backend claims delivery');
+  check(await claim()==='busy','concurrent delivery is excluded');
+  await role('service_role',"SELECT public.finish_push_delivery($1,$2,'NEW_RIDE',true)",[sub,ride.id]);
+  check(await claim()==='sent','acknowledged delivery is deduplicated');
+  await denied('anon','SELECT public.publish_ride_location($1,$2,0,0,5)',[ride.id,token]);
   await role('anon','SELECT * FROM public.accept_ride($1,$2)',[ride.id,token]);
   check((await role('anon','SELECT * FROM public.get_driver_rides($1)',[token])).rows[0].id === ride.id,'driver can restore accepted ride');
+  await denied('anon','SELECT public.publish_ride_location($1,$2,0,0,5)',[ride.id,user]);
+  await denied('anon','SELECT public.publish_ride_location($1,$2,95,0,5)',[ride.id,token]);
+  await role('anon','SELECT public.publish_ride_location($1,$2,-0.15,-50.38,10)',[ride.id,token]);
+  check((await role('anon','SELECT * FROM public.read_ride_location($1,$2)',[ride.id,user])).rowCount===0,'GPS rejects incorrect passenger token');
+  check((await role('anon','SELECT * FROM public.read_ride_location($1,$2)',[ride.id,ride.public_tracking_token])).rowCount===1,'passenger reads authorized GPS sample');
+  await client.query("UPDATE public.ride_live_locations SET updated_at=now()-interval '31 seconds'");
+  check((await role('anon','SELECT * FROM public.read_ride_location($1,$2)',[ride.id,ride.public_tracking_token])).rowCount===0,'stale GPS sample is hidden');
+  await role('anon','SELECT public.publish_ride_location($1,$2,0,0,5)',[ride.id,token]);
+  await role('anon','SELECT public.stop_ride_location($1,$2)',[ride.id,token]);
+  check((await client.query('SELECT * FROM public.ride_live_locations')).rowCount===0,'stop removes GPS sample');
+  await role('anon','SELECT public.publish_ride_location($1,$2,0,0,5)',[ride.id,token]);
   // Exercise contention on the same driver through two independent connections.
   await role('anon','SELECT * FROM public.cancel_ride($1,$2)',[ride.id,ride.public_tracking_token]);
+  check((await client.query('SELECT * FROM public.ride_live_locations')).rowCount===0,'cancellation removes GPS sample');
   const otherRide = (await role('anon','SELECT * FROM public.create_ride($1,$2,$3,$4,$5,$6,$7,$8,$9)',payload)).rows[0];
   const thirdRide = (await role('anon','SELECT * FROM public.create_ride($1,$2,$3,$4,$5,$6,$7,$8,$9)',payload)).rows[0];
   const connections = [db.getPgClient(), db.getPgClient()];
@@ -105,6 +153,10 @@ try {
   await role('anon','SELECT public.driver_logout($1)',[nextToken]);
   await denied('anon','SELECT * FROM public.get_driver_rides($1)',[nextToken]);
   check((await client.query("SELECT has_function_privilege('anon','public.cleanup_inactive_push_subscriptions(integer)','EXECUTE') AS allowed")).rows[0].allowed === false,'maintenance RPC is private');
+  await denied('anon',"SELECT public.is_ride_push_webhook_authorized('Bearer invalid')");
+  check((await role('service_role',"SELECT public.is_ride_push_webhook_authorized('Bearer invalid') AS ok")).rows[0].ok===false,'invalid webhook token fails closed');
+  const webhookToken=(await client.query("SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name='bicitaxi_ride_push_webhook'")).rows[0].decrypted_secret;
+  check((await role('service_role','SELECT public.is_ride_push_webhook_authorized($1) AS ok',['Bearer '+webhookToken])).rows[0].ok===true,'Vault credential authorizes backend webhook');
   console.log(`${count} security checks passed.`);
 } finally {
   await client?.end();
