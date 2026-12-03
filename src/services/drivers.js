@@ -11,12 +11,7 @@ import { supabase } from "../lib/supabaseClient";
  * @returns {Promise<Array>} Lista de motoristas disponíveis.
  */
 export async function getAvailableDrivers() {
-  const { data, error } = await supabase
-    .from("drivers")
-    .select("id, name, phone, vehicle_type, is_available")
-    .eq("status", "approved")
-    .eq("is_available", true)
-    .order("name");
+  const { data, error } = await supabase.rpc("get_available_drivers");
 
   if (error) {
     console.error("Erro ao buscar motoristas disponíveis:", error);
@@ -35,11 +30,10 @@ export async function driverLogin(phone, pin) {
   return Array.isArray(data) ? data[0] : data;
 }
 
-export async function adminApproveDriver(driverId, pin, adminSecret) {
+export async function adminApproveDriver(driverId, pin) {
   const { error } = await supabase.rpc("admin_approve_driver", {
     p_driver_id: driverId,
-    p_pin: pin,
-    p_admin_secret: adminSecret
+    p_pin: pin
   });
   if (error) throw error;
 }

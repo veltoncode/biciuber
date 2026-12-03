@@ -253,8 +253,8 @@ function PassengerApp({ onNavigateToDriver, onNavigateToHome }) {
         if (
           parsed &&
           (parsed.status === "REQUESTED" || parsed.status === "ACCEPTED" || parsed.status === "DRIVER_ARRIVING" || parsed.status === "DRIVER_ARRIVED" || parsed.status === "IN_PROGRESS") &&
-          parsed.expiresAt &&
-          new Date(parsed.expiresAt) > new Date()
+          (parsed.status !== "REQUESTED" ||
+            (parsed.expiresAt && new Date(parsed.expiresAt) > new Date()))
         ) {
           setActiveRide(parsed);
           setStage("requested");
@@ -274,7 +274,7 @@ function PassengerApp({ onNavigateToDriver, onNavigateToHome }) {
 
     const loadDriver = async (driverId) => {
       try {
-        const d = await getDriverById(driverId);
+        const d = await getDriverById(driverId, activeRide.id, activeRide.publicTrackingToken);
         if (d) setDriverInfo(d);
       } catch (err) {
         console.error("Erro ao buscar motorista:", err);
@@ -288,6 +288,7 @@ function PassengerApp({ onNavigateToDriver, onNavigateToHome }) {
 
     const unsubscribe = subscribeToRide(
       activeRide.id,
+      activeRide.publicTrackingToken,
       (newRide) => {
         // Atualiza a UI se o status for um dos ativos
         // Comparar status antigo
@@ -888,7 +889,7 @@ function DriverLogin({ onLogin, onBack }) {
     setError("");
     try {
       const data = await driverLogin(phone, pin);
-      console.log("driverLogin bem-sucedido:", data);
+
 
       if (typeof window !== 'undefined') {
         localStorage.setItem('biciuber_driver_token', data.session_token);
@@ -924,9 +925,9 @@ function DriverLogin({ onLogin, onBack }) {
     setLoading(true);
     setError("");
     const digits = onlyDigits(phone);
-    const { error: err } = await supabase
-      .from("drivers")
-      .insert({ name, phone: digits, plate: plate || null, status: 'pending' });
+    const { error: err } = await supabase.rpc("register_driver", {
+      p_name: name, p_phone: digits, p_plate: plate || null
+    });
     setLoading(false);
     if (err) {
       setError(err.code === "23505" ? "Esse telefone já está cadastrado." : `Erro ao cadastrar: ${err.message} / ${err.details || err.code}`);
@@ -1064,14 +1065,11 @@ function DriverApp({ driver, onLogout }) {
   // Sincroniza disponibilidade inicial do motorista diretamente da base
   useEffect(() => {
     if (driver?.id) {
-      supabase
-        .from("drivers")
-        .select("is_available")
-        .eq("id", driver.id)
-        .maybeSingle()
+      supabase.rpc("get_driver_profile", { p_session_token: driver.sessionToken })
         .then(({ data, error }) => {
-          if (!error && data && typeof data.is_available === "boolean") {
-            setAvailable(data.is_available);
+          const profile = data?.[0];
+          if (!error && profile && typeof profile.is_available === "boolean") {
+            setAvailable(profile.is_available);
           }
         });
     }
@@ -1485,6 +1483,8 @@ function DriverApp({ driver, onLogout }) {
 
   const handleLogout = async () => {
     try {
+      const { error } = await supabase.rpc("driver_logout", { p_session_token: driver.sessionToken });
+      if (error) throw error;
       await unsubscribeFromPush();
     } catch (err) {
       console.error("Erro ao desinscrever do push no logout:", err);
@@ -1910,8 +1910,8 @@ function DriverApp({ driver, onLogout }) {
 
 // ---------------- ADMIN ----------------
 function AdminLogin({ onLoggedIn }) {
-  const [email, setEmail] = useState("hsarges@icloud.com");
-  const [password, setPassword] = useState("biciadmin2026");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -1925,7 +1925,12 @@ function AdminLogin({ onLoggedIn }) {
       });
       if (authError) throw authError;
 
-      onLoggedIn({ user: data.user, secret: "biciadmin2026" });
+      const { data: allowed, error: roleError } = await supabase.rpc("is_admin");
+      if (roleError || !allowed) {
+        await supabase.auth.signOut();
+        throw new Error("Acesso administrativo não autorizado.");
+      }
+      onLoggedIn({ user: data.user });
     } catch (err) {
       setError(err.message === "Invalid login credentials" ? "E-mail ou senha incorretos." : err.message);
     } finally {
@@ -1953,7 +1958,6 @@ function AdminLogin({ onLoggedIn }) {
 
 function AdminApp() {
   const [adminUser, setAdminUser] = useState(null);
-  const [adminSecret, setAdminSecret] = useState(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [tab, setTab] = useState("drivers");
   const [drivers, setDrivers] = useState([]);
@@ -1964,25 +1968,23 @@ function AdminApp() {
   const [actionLoading, setActionLoading] = useState({});
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
+    let active = true;
+    let revision = 0;
+    const check = async (session) => {
+      const current = ++revision;
+      if (active) setAdminUser(null);
       if (session?.user) {
-        setAdminUser(session.user);
-        setAdminSecret("biciadmin2026");
+        const { data, error } = await supabase.rpc("is_admin");
+        if (active && current === revision && !error && data === true) setAdminUser(session.user);
       }
-      setCheckingAuth(false);
-    });
-
+      if (active && current === revision) setCheckingAuth(false);
+    };
+    supabase.auth.getSession().then(({ data }) => check(data.session));
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (session?.user) {
-        setAdminUser(session.user);
-        setAdminSecret("biciadmin2026");
-      } else {
-        setAdminUser(null);
-        setAdminSecret(null);
-      }
+      // Run outside the Auth callback to avoid holding its internal lock during an RPC.
+      setTimeout(() => { if (active) check(session); }, 0);
     });
-
-    return () => subscription.unsubscribe();
+    return () => { active = false; subscription.unsubscribe(); };
   }, []);
 
   const fetchDrivers = async () => {
@@ -2026,14 +2028,13 @@ function AdminApp() {
   const handleLogout = async () => {
     await supabase.auth.signOut();
     setAdminUser(null);
-    setAdminSecret(null);
   };
 
   const handleApprove = async (d) => {
-    const pin = Math.floor(100000 + Math.random() * 900000).toString(); // 6 digits
+    const pin = (100000 + Math.floor(crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32 * 900000)).toString(); // 6 digits
     setActionLoading(prev => ({ ...prev, [d.id]: 'approve' }));
     try {
-      await adminApproveDriver(d.id, pin, adminSecret || "biciadmin2026");
+      await adminApproveDriver(d.id, pin);
       setGeneratedPin({ name: d.name, pin, isReset: false });
       await fetchDrivers();
     } catch (err) {
@@ -2052,14 +2053,13 @@ function AdminApp() {
       return;
     }
 
-    const novoPin = Math.floor(100000 + Math.random() * 900000).toString();
+    const novoPin = (100000 + Math.floor(crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32 * 900000)).toString();
     setActionLoading(prev => ({ ...prev, [driver.id]: 'pin' }));
 
     try {
       const { error } = await supabase.rpc('admin_reset_driver_pin', {
         p_driver_id: driver.id,
-        p_new_pin: novoPin,
-        p_admin_secret: adminSecret || 'biciadmin2026'
+        p_new_pin: novoPin
       });
 
       if (error) throw error;
@@ -2087,8 +2087,7 @@ function AdminApp() {
 
     try {
       const { error } = await supabase.rpc('admin_ban_driver', {
-        p_driver_id: driver.id,
-        p_admin_secret: adminSecret || 'biciadmin2026'
+        p_driver_id: driver.id
       });
 
       if (error) {
@@ -2121,8 +2120,7 @@ function AdminApp() {
 
     try {
       const { error } = await supabase.rpc('admin_delete_driver', {
-        p_driver_id: driver.id,
-        p_admin_secret: 'biciadmin2026'
+        p_driver_id: driver.id
       });
 
       if (error) {
@@ -2215,7 +2213,7 @@ function AdminApp() {
   }
 
   if (!adminUser) {
-    return <AdminLogin onLoggedIn={({ user, secret }) => { setAdminUser(user); setAdminSecret(secret); }} />;
+    return <AdminLogin onLoggedIn={({ user }) => setAdminUser(user)} />;
   }
 
   return (

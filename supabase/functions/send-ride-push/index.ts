@@ -35,7 +35,7 @@ serve(async (req) => {
     // Validação de Segredo do Webhook (prevenir chamadas externas não autorizadas)
     const webhookSecret = Deno.env.get("WEBHOOK_SECRET");
     const authHeader = req.headers.get("authorization");
-    if (webhookSecret && authHeader !== `Bearer ${webhookSecret}`) {
+    if (!webhookSecret || authHeader !== `Bearer ${webhookSecret}`) {
       return new Response("Unauthorized", { status: 401 });
     }
 

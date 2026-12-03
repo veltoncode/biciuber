@@ -1,4 +1,4 @@
-﻿-- 1. Tabela de Inscries de Push Notification
+-- 1. Tabela de Inscries de Push Notification
 CREATE TABLE IF NOT EXISTS public.push_subscriptions (
     id uuid primary key default gen_random_uuid(),
     endpoint text not null unique,
@@ -38,7 +38,7 @@ BEGIN
     NEW.updated_at = now();
     RETURN NEW;
 END;
-$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS update_push_subs_updated_at ON public.push_subscriptions;
 CREATE TRIGGER update_push_subs_updated_at
@@ -59,7 +59,7 @@ BEGIN
     GET DIAGNOSTICS deleted_count = ROW_COUNT;
     RETURN deleted_count;
 END;
-$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
 
 -- 5. Row Level Security
 ALTER TABLE public.push_subscriptions ENABLE ROW LEVEL SECURITY;
